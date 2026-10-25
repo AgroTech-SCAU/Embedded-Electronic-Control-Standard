@@ -1,6 +1,7 @@
 #include "dm_motor_core.h"
 
 #include <stddef.h>
+#include <math.h>
 #include <string.h>
 
 // ! ========================= 变 量 声 明 ========================= ! //
@@ -74,6 +75,24 @@ BusMotorStatus dm_motor_registry_register(DmMotorRegistry* registry, BusMotorId 
     if(config->firmware.major != DM_MOTOR_FIRMWARE_V3 && config->firmware.major != DM_MOTOR_FIRMWARE_V4) {
         return MOTOR_STATUS_INVALID_PARAM;
     }
+    spec = dm_motor_model_get(config->model);
+    if(spec == 0 && config->model != DM_MOTOR_MODEL_CUSTOM) {
+        return MOTOR_STATUS_UNSUPPORTED;
+    }
+    if((config->model == DM_MOTOR_MODEL_CUSTOM && config->limits_override == 0) ||
+       !isfinite(config->pos_vel_max_speed_rad_s) || config->pos_vel_max_speed_rad_s < 0.0f) {
+        return MOTOR_STATUS_INVALID_PARAM;
+    }
+    if(config->limits_override != 0 &&
+       (!isfinite(config->limits_override->q_max) || config->limits_override->q_max <= 0.0f ||
+        !isfinite(config->limits_override->dq_max) || config->limits_override->dq_max <= 0.0f ||
+        !isfinite(config->limits_override->tau_max) || config->limits_override->tau_max <= 0.0f ||
+        /* Keep the existing 16/12-bit feedback decoder's float intermediates finite. */
+        !isfinite(config->limits_override->q_max * 131072.0f) ||
+        !isfinite(config->limits_override->dq_max * 8192.0f) ||
+        !isfinite(config->limits_override->tau_max * 8192.0f))) {
+        return MOTOR_STATUS_INVALID_PARAM;
+    }
     if(dm_motor_registry_find_by_motor_id(registry, motor_id) != 0 ||
        dm_motor_registry_find_by_can_id(registry, config->can_id) != 0) {
         return MOTOR_STATUS_ALREADY_BOUND;
@@ -83,11 +102,6 @@ BusMotorStatus dm_motor_registry_register(DmMotorRegistry* registry, BusMotorId 
     }
     if(registry->count >= registry->capacity) {
         return MOTOR_STATUS_NO_RESOURCE;
-    }
-
-    spec = dm_motor_model_get(config->model);
-    if(spec == 0) {
-        return MOTOR_STATUS_UNSUPPORTED;
     }
 
     instance = registry->count;
@@ -100,7 +114,9 @@ BusMotorStatus dm_motor_registry_register(DmMotorRegistry* registry, BusMotorId 
     instance_ptr->feedback_timeout_ms = config->feedback_timeout_ms;
     instance_ptr->model = config->model;
     instance_ptr->firmware = config->firmware;
-    instance_ptr->limits = spec->limits;
+    instance_ptr->limits = config->limits_override != 0 ? *config->limits_override : spec->limits;
+    instance_ptr->pos_vel_max_speed_rad_s = config->pos_vel_max_speed_rad_s > 0.0f
+        ? config->pos_vel_max_speed_rad_s : instance_ptr->limits.dq_max;
     instance_ptr->mode = config->default_mode;
     instance_ptr->kp = DM_MOTOR_DEFAULT_KP;
     instance_ptr->kd = DM_MOTOR_DEFAULT_KD;

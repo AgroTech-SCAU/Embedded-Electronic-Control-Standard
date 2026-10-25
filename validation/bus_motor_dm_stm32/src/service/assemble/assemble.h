@@ -25,5 +25,7 @@ SystemStatus assemble_rgb(void);
 
 /** 初始化 CAN1 并绑定达妙电机硬件与驱动 */
 SystemStatus assemble_motor(void);
+/** 主循环消费 CAN 原始帧（含ACK）；溢出返回错误 */
+SystemStatus assemble_motor_process(void);
 
 #endif

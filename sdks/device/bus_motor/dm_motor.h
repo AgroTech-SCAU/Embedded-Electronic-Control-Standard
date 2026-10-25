@@ -64,6 +64,7 @@ typedef enum {
     DM_MOTOR_MODEL_DMH6215,     /**< DMH6215 */
     DM_MOTOR_MODEL_DMS3519,     /**< DMS3519 */
     DM_MOTOR_MODEL_DMG6220,     /**< DMG6220 */
+    DM_MOTOR_MODEL_CUSTOM,      /**< 显式配置编解码量程，不推断物理型号 */
 } DmMotorModel;
 
 /**
@@ -113,6 +114,8 @@ typedef struct {
     DmMotorFirmwareInfo firmware; /**< 固件版本 */
     DmMotorMode default_mode;     /**< 绑定时的硬件控制模式 */
     uint32_t feedback_timeout_ms; /**< 0 保留原行为，非零启用反馈超时检查 */
+    const DmMotorLimitParam* limits_override; /**< 可选量程，绑定时复制；CUSTOM 必填 */
+    float pos_vel_max_speed_rad_s; /**< POS_VEL 速度绝对值上限；0 使用最终 dq_max */
 } DmMotorConfig;
 
 /**
@@ -129,6 +132,7 @@ typedef struct {
     DmMotorModel model;                  /**< 电机型号 */
     DmMotorFirmwareInfo firmware;        /**< 固件版本 */
     DmMotorLimitParam limits;            /**< 当前 MIT 编解码量程 */
+    float pos_vel_max_speed_rad_s;       /**< 独立的 POS_VEL 速度绝对值上限 */
     DmMotorMode mode;                    /**< 当前硬件控制模式 */
     bool mode_confirmed;                 /**< 当前硬件控制模式是否已由应答确认 */
     float position;                      /**< 目标位置 */
@@ -141,9 +145,60 @@ typedef struct {
     uint32_t last_rx_ms;                 /**< 最近一次反馈时间 */
     uint32_t feedback_timeout_ms;       /**< 反馈超时阈值 */
     uint32_t rx_count;                   /**< 已接收反馈帧数量 */
-    volatile uint32_t mode_ack_sequence; /**< 模式应答序号 */
-    volatile uint32_t mode_ack_value;    /**< 最近一次模式应答值 */
+    uint32_t mode_ack_sequence; /**< 模式应答序号 */
+    uint32_t mode_ack_value;    /**< 最近一次模式应答值 */
+    bool mode_pending;                   /**< 非阻塞模式事务正在等待应答 */
+    DmMotorMode requested_mode;          /**< 本次事务的目标模式 */
+    uint32_t mode_request_ms;            /**< 本次请求发送时间 */
+    uint32_t mode_request_ack_sequence;  /**< 发送前应答序号 */
+    bool mode_quarantine;               /**< 取消后暂不接受新模式事务 */
+    uint32_t mode_cancel_ms;             /**< 取消后的应答隔离起点 */
+    bool mode_uncertain;                /**< 硬件可能已切到被取消的目标模式 */
+    DmMotorMode uncertain_mode;          /**< 失能时须同时覆盖的目标模式 */
 } DmMotorInstance;
+
+/** @brief 每路总线独立的实例表；由调用者静态持有 */
+typedef struct {
+    DmMotorInstance* instances;
+    uint16_t capacity;
+    uint16_t count;
+} DmMotorRegistry;
+
+/**
+ * @brief 每路达妙总线的驱动上下文，不共享活动总线或注册表
+ * @details 首次使用须以 {0} 初始化；bus、instances 和 ops.context 的生命周期须覆盖绑定的所有电机
+ * 仍有公共绑定引用该 bus 时 init 返回 ALREADY_BOUND，不改变端口及实例
+ * 先安全停止硬件、bus_motor.init() 清除全部公共绑定后，才可重新初始化
+ * 所有 receive/控制调用须由同一个主循环或受外部串行化保护的任务执行
+ */
+typedef struct {
+    BusMotorPortOps ops;
+    DmMotorRegistry registry;
+    bool initialized;
+} DmMotorBus;
+
+BusMotorStatus dm_motor_bus_init(DmMotorBus* bus, const BusMotorPortOps* ops,
+                                 DmMotorInstance* instances, uint16_t capacity);
+BusMotorStatus dm_motor_bus_bind(DmMotorBus* bus, BusMotorId motor_id, const DmMotorConfig* config);
+
+/**
+ * @brief 单一接收入口，校验完整参数路由及普通反馈电机 ID
+ * @return OK + is_feedback=true 为普通反馈；OK + false 为参数应答
+ * NOT_FOUND 为非本总线实例，INVALID_PARAM 为帧长度或参数错误
+ * 可识别迟到参数应答，但仅正在等待的事务可用它确认目标模式
+ */
+BusMotorStatus dm_motor_bus_receive(DmMotorBus* bus, uint32_t frame_id, const uint8_t* data,
+                                    uint8_t len, BusMotorFeedback* feedback, bool* is_feedback);
+
+/**
+ * @brief 带原始到达时间的主循环接收入口；排队接收必须使用此接口
+ * @param received_ms 与端口单调时钟同源的帧到达时间（ISR 入队时记录）
+ * @details ACK 到达时间须属于本次请求窗口，解析时事务也须尚未超时
+ * 普通反馈的新鲜度按到达时间计算，排队不延长有效期
+ */
+BusMotorStatus dm_motor_bus_receive_at(DmMotorBus* bus, uint32_t frame_id, const uint8_t* data,
+                                       uint8_t len, uint32_t received_ms,
+                                       BusMotorFeedback* feedback, bool* is_feedback);
 
 // ! ========================= 接 口 函 数 声 明 ========================= ! //
 
@@ -197,7 +252,11 @@ BusMotorStatus dm_motor_clear_error(BusMotorId motor_id);
 BusMotorStatus dm_motor_save_zero(BusMotorId motor_id);
 
 /**
- * @brief 切换指定达妙电机硬件模式
+ * @brief 非阻塞切换指定达妙电机硬件模式
+ * @details 首次发送返回 BUSY；主循环接收帧后重复调用，匹配应答后返回 OK
+ * 必须注入单调 ms 时钟，100ms 超时；期间控制返回 BUSY
+ * disable/stop 取消事务并隔离迟到应答 100ms，等待隔离期间请求返回 BUSY
+ * 协议没有事务序号：平台必须保证排队/线上应答延迟不超过该隔离窗口
  * @param motor_id 业务逻辑电机 ID
  * @param mode 达妙硬件控制模式
  * @return 电机状态码

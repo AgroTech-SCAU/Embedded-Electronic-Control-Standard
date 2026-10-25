@@ -16,15 +16,6 @@ typedef struct {
     DmMotorLimitParam limits; /**< MIT 编解码量程 */
 } DmMotorModelSpec;
 
-/**
- * @brief 达妙电机实例注册表
- */
-typedef struct {
-    DmMotorInstance* instances; /**< assemble 提供的电机实例数组 */
-    uint16_t capacity;          /**< 实例数组容量 */
-    uint16_t count;             /**< 已注册电机数量 */
-} DmMotorRegistry;
-
 // ! ========================= 接 口 函 数 声 明 ========================= ! //
 
 /**

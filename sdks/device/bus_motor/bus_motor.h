@@ -38,7 +38,11 @@
     X(NOT_FOUND, 10)       \
     X(ALREADY_BOUND, 11)   \
     X(NO_RESOURCE, 12)     \
-    X(PROFILE_MISMATCH, 13)
+    X(PROFILE_MISMATCH, 13) \
+    X(BUSY, 14)             \
+    X(TX_FULL, 15)          \
+    X(CANCELLED, 16)        \
+    X(BUS_OFF, 17)
 
 #define X(name, value) MOTOR_STATUS_##name = value,
 /**
@@ -186,6 +190,7 @@ typedef enum {
     BUS_MOTOR_FEEDBACK_TEMPERATURE = 1u << 3,
     BUS_MOTOR_FEEDBACK_CURRENT = 1u << 4,     /**< 电流 A，需确认换算 */
     BUS_MOTOR_FEEDBACK_CURRENT_RAW = 1u << 5, /**< 厂家原始值，不能当成 N*m */
+    BUS_MOTOR_FEEDBACK_STATE = 1u << 6,
 } BusMotorFeedbackValid;
 
 /**
@@ -196,13 +201,21 @@ typedef struct {
     float mos;   /**< MOS 温度，单位 degC */
 } BusMotorTemperature;
 
+typedef enum {
+    BUS_MOTOR_STATE_UNKNOWN = 0u,
+    BUS_MOTOR_STATE_DISABLED,
+    BUS_MOTOR_STATE_ENABLED,
+    BUS_MOTOR_STATE_FAULT,
+} BusMotorState;
+
 /**
  * @brief 电机统一反馈
  */
 typedef struct {
     BusMotorId id;                   /**< 业务逻辑电机 ID */
     uint32_t valid;                  /**< 有效字段位图 */
-    uint8_t error_code;              /**< 最近一次反馈错误码 */
+    uint8_t error_code;              /**< 厂家原始状态码，仅用于诊断 */
+    BusMotorState state;            /**< 统一运行状态，仅 STATE 有效时使用 */
     float position;                  /**< 当前位置，单位 rad */
     float velocity;                  /**< 当前速度，单位 rad/s */
     float torque;                    /**< 当前扭矩，单位 N*m */
@@ -279,6 +292,7 @@ typedef struct {
      * @param profile 控制 Profile
      * @return 电机状态码
      */
+    /** @brief BUSY 时重复调用推进；未返回 OK 前 current 为 NONE，禁止命令 */
     BusMotorStatus (*activate)(BusMotorId id, BusMotorProfile profile);
 
     /**
@@ -445,6 +459,11 @@ typedef struct {
      * @brief 可选清空接收缓冲
      */
     void (*flush_rx)(void);
+
+    /** @brief 新端口优先；context 由调用者持有并保证生命周期 */
+    void* context;
+    BusMotorStatus (*send_frame)(void* context, uint32_t id, const uint8_t* data, uint8_t len);
+    uint32_t (*clock_ms)(void* context);
 } BusMotorPortOps;
 
 /**
@@ -467,7 +486,7 @@ typedef struct {
      * @param action 基础动作
      * @return 电机状态码
      */
-    BusMotorStatus (*basic)(uint16_t instance, BusMotorBasicAction action);
+    BusMotorStatus (*basic)(void* context, uint16_t instance, BusMotorBasicAction action);
 
     /**
      * @brief 激活控制 Profile
@@ -475,7 +494,7 @@ typedef struct {
      * @param profile 控制 Profile
      * @return 电机状态码
      */
-    BusMotorStatus (*activate)(uint16_t instance, BusMotorProfile profile);
+    BusMotorStatus (*activate)(void* context, uint16_t instance, BusMotorProfile profile);
 
     /**
      * @brief 执行控制命令
@@ -483,7 +502,7 @@ typedef struct {
      * @param command 控制命令
      * @return 电机状态码
      */
-    BusMotorStatus (*command)(uint16_t instance, BusMotorCommand command);
+    BusMotorStatus (*command)(void* context, uint16_t instance, BusMotorCommand command);
 
     /**
      * @brief 获取完整反馈
@@ -491,7 +510,7 @@ typedef struct {
      * @param feedback 输出反馈
      * @return 电机状态码
      */
-    BusMotorStatus (*feedback)(uint16_t instance, BusMotorFeedback* feedback);
+    BusMotorStatus (*feedback)(void* context, uint16_t instance, BusMotorFeedback* feedback);
 
     /**
      * @brief 执行厂家原生电机组控制
@@ -501,7 +520,7 @@ typedef struct {
      * @param policy 电机组控制策略
      * @return 电机状态码
      */
-    BusMotorStatus (*group_command)(const uint16_t* instances, const BusMotorCommand* commands, uint8_t count,
+    BusMotorStatus (*group_command)(void* context, const uint16_t* instances, const BusMotorCommand* commands, uint8_t count,
                                     BusMotorGroupPolicy policy);
 } BusMotorDriver;
 
@@ -600,4 +619,16 @@ BusMotorStatus bus_motor_driver_unregister(BusMotorId id);
  */
 BusMotorStatus bus_motor_driver_reset_profile(BusMotorId id);
 
+
+/** @brief Context-aware registration; context must outlive the logical binding */
+BusMotorStatus bus_motor_driver_register_with_context(BusMotorId id, const BusMotorDriver* driver,
+    void* context, uint16_t instance, BusMotorProfileMask profiles);
+/** @brief Return context only when the logical motor belongs to expected_driver */
+void* bus_motor_driver_context(BusMotorId id, const BusMotorDriver* expected_driver, uint16_t* instance);
+/** @brief True when a live binding still owns this non-NULL context */
+bool bus_motor_driver_has_context(const void* context);
+/** @brief New structured port callbacks take precedence over legacy callbacks */
+BusMotorStatus bus_motor_port_send(const BusMotorPortOps* ops, uint32_t id, const uint8_t* data, uint8_t len);
+uint32_t bus_motor_port_now_ms(const BusMotorPortOps* ops);
+bool bus_motor_port_has_clock(const BusMotorPortOps* ops);
 #endif

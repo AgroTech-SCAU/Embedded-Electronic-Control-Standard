@@ -26,9 +26,11 @@ bool motor_test_init(void);
 void motor_test_process(void);
 
 /**
- * @brief 从中断上下文交付已解析的电机反馈
+ * @brief 从串行主循环交付已解析的电机反馈
  * @param feedback 由设备层解析完成的业务逻辑反馈
  */
-void motor_test_on_feedback_from_isr(const BusMotorFeedback* feedback);
+void motor_test_on_feedback(const BusMotorFeedback* feedback);
+/** CAN 队列丢帧时请求故障锁存与安全失能 */
+void motor_test_on_transport_error(void);
 
 #endif

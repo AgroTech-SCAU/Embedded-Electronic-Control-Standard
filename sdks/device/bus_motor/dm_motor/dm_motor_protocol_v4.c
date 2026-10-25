@@ -238,8 +238,10 @@ static BusMotorStatus dm_motor_v4_decode_feedback(const DmMotorInstance* context
 
     feedback->id = context->motor_id;
     feedback->valid = BUS_MOTOR_FEEDBACK_POSITION | BUS_MOTOR_FEEDBACK_VELOCITY |
-                      BUS_MOTOR_FEEDBACK_TORQUE | BUS_MOTOR_FEEDBACK_TEMPERATURE;
+                      BUS_MOTOR_FEEDBACK_TORQUE | BUS_MOTOR_FEEDBACK_TEMPERATURE | BUS_MOTOR_FEEDBACK_STATE;
     feedback->error_code = (uint8_t)(data[0] >> 4);
+    feedback->state = feedback->error_code == 0u ? BUS_MOTOR_STATE_DISABLED
+                    : feedback->error_code == 1u ? BUS_MOTOR_STATE_ENABLED : BUS_MOTOR_STATE_FAULT;
     dm_motor_codec_decode_feedback(&context->limits, data, &feedback->position, &feedback->velocity, &feedback->torque);
     feedback->temperature.mos = (float)data[6];
     feedback->temperature.motor = (float)data[7];
@@ -254,7 +256,13 @@ static bool dm_motor_v4_is_parameter(const uint8_t data[DM_MOTOR_CMD_LEN]) {
         return false;
     }
 
-    return data[2] == DM_MOTOR_V4_REG_CMD_READ || data[2] == DM_MOTOR_V4_REG_CMD_WRITE;
+    /* This backend currently handles only the mode register. Checking the
+     * complete response shape avoids treating position low bytes 0x33/0x55
+     * as register replies, including disabled motor feedback (state nibble 0) */
+    return (data[2] == DM_MOTOR_V4_REG_CMD_READ || data[2] == DM_MOTOR_V4_REG_CMD_WRITE) &&
+           data[3] == DM_MOTOR_V4_REG_MODE_ID &&
+           data[4] >= DM_MOTOR_MODE_MIT && data[4] <= DM_MOTOR_MODE_POS_FORCE &&
+           data[5] == 0u && data[6] == 0u && data[7] == 0u;
 }
 
 /**

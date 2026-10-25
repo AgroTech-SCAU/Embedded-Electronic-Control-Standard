@@ -11,6 +11,7 @@ typedef struct {
     bool used;                       /**< 绑定项是否有效 */
     BusMotorId id;                   /**< 业务逻辑电机 ID */
     const BusMotorDriver* driver;    /**< 厂家驱动函数表 */
+    void* context;                  /**< 显式总线/驱动实例上下文 */
     uint16_t instance;               /**< 厂家驱动内部实例编号 */
     BusMotorProfileMask profiles;    /**< 支持的 Profile 位图 */
     BusMotorProfile current_profile; /**< 当前激活的 Profile */
@@ -328,6 +329,11 @@ const BusMotorInterface bus_motor = {
  */
 BusMotorStatus bus_motor_driver_register(BusMotorId id, const BusMotorDriver* driver, uint16_t instance,
                                          BusMotorProfileMask profiles) {
+    return bus_motor_driver_register_with_context(id, driver, 0, instance, profiles);
+}
+
+BusMotorStatus bus_motor_driver_register_with_context(BusMotorId id, const BusMotorDriver* driver,
+    void* context, uint16_t instance, BusMotorProfileMask profiles) {
     uint16_t i;
 
     if(s_is_initialized == false) {
@@ -345,6 +351,7 @@ BusMotorStatus bus_motor_driver_register(BusMotorId id, const BusMotorDriver* dr
             s_entries[i].used = true;
             s_entries[i].id = id;
             s_entries[i].driver = driver;
+            s_entries[i].context = context;
             s_entries[i].instance = instance;
             s_entries[i].profiles = profiles;
             s_entries[i].current_profile = BUS_MOTOR_PROFILE_NONE;
@@ -490,7 +497,7 @@ static BusMotorStatus bus_motor_enable_impl(BusMotorId id) {
         return MOTOR_STATUS_UNSUPPORTED;
     }
 
-    return entry->driver->basic(entry->instance, BUS_MOTOR_BASIC_ENABLE);
+    return entry->driver->basic(entry->context, entry->instance, BUS_MOTOR_BASIC_ENABLE);
 }
 
 /**
@@ -506,7 +513,7 @@ static BusMotorStatus bus_motor_disable_impl(BusMotorId id) {
         return MOTOR_STATUS_UNSUPPORTED;
     }
 
-    return entry->driver->basic(entry->instance, BUS_MOTOR_BASIC_DISABLE);
+    return entry->driver->basic(entry->context, entry->instance, BUS_MOTOR_BASIC_DISABLE);
 }
 
 /**
@@ -522,7 +529,7 @@ static BusMotorStatus bus_motor_stop_impl(BusMotorId id) {
         return MOTOR_STATUS_UNSUPPORTED;
     }
 
-    return entry->driver->basic(entry->instance, BUS_MOTOR_BASIC_STOP);
+    return entry->driver->basic(entry->context, entry->instance, BUS_MOTOR_BASIC_STOP);
 }
 
 /**
@@ -538,7 +545,7 @@ static BusMotorStatus bus_motor_brake_impl(BusMotorId id) {
         return MOTOR_STATUS_UNSUPPORTED;
     }
 
-    return entry->driver->basic(entry->instance, BUS_MOTOR_BASIC_BRAKE);
+    return entry->driver->basic(entry->context, entry->instance, BUS_MOTOR_BASIC_BRAKE);
 }
 
 /**
@@ -583,17 +590,17 @@ static BusMotorStatus bus_motor_profile_activate_impl(BusMotorId id, BusMotorPro
     if(entry == 0) {
         return MOTOR_STATUS_NOT_FOUND;
     }
+    /* Any unsuccessful activation invalidates the previously selected profile */
+    entry->current_profile = BUS_MOTOR_PROFILE_NONE;
     if(bus_motor_profile_is_single(profile) == false) {
         return MOTOR_STATUS_INVALID_PARAM;
     }
     if((entry->profiles & (BusMotorProfileMask)profile) == 0u) {
         return MOTOR_STATUS_UNSUPPORTED;
     }
-    if(entry->current_profile == profile) {
-        return MOTOR_STATUS_OK;
-    }
-
-    status = entry->driver->activate(entry->instance, profile);
+    /* A BUSY/failed switch invalidates the old profile immediately. Poll the
+     * backend even for the same profile: only it knows whether an ACK is pending */
+    status = entry->driver->activate(entry->context, entry->instance, profile);
     if(status == MOTOR_STATUS_OK) {
         entry->current_profile = profile;
     }
@@ -628,7 +635,7 @@ static BusMotorStatus bus_motor_feedback_all_impl(BusMotorId id, BusMotorFeedbac
         return MOTOR_STATUS_INVALID_PARAM;
     }
 
-    status = entry->driver->feedback(entry->instance, feedback);
+    status = entry->driver->feedback(entry->context, entry->instance, feedback);
     if(status == MOTOR_STATUS_OK) {
         feedback->id = id;
     }
@@ -800,6 +807,7 @@ static BusMotorStatus bus_motor_group_enable_impl(BusMotorGroupId group_id) {
 static BusMotorStatus bus_motor_group_disable_impl(BusMotorGroupId group_id) {
     BusMotorGroupEntry* group = bus_motor_group_find(group_id);
     BusMotorStatus status;
+    BusMotorStatus result = MOTOR_STATUS_OK;
     uint8_t i;
 
     if(group == 0) {
@@ -808,12 +816,10 @@ static BusMotorStatus bus_motor_group_disable_impl(BusMotorGroupId group_id) {
 
     for(i = 0u; i < group->count; ++i) {
         status = bus_motor_disable_impl(group->motors[i]);
-        if(status != MOTOR_STATUS_OK) {
-            return status;
-        }
+        if(result == MOTOR_STATUS_OK && status != MOTOR_STATUS_OK) result = status;
     }
 
-    return MOTOR_STATUS_OK;
+    return result;
 }
 
 /**
@@ -822,6 +828,7 @@ static BusMotorStatus bus_motor_group_disable_impl(BusMotorGroupId group_id) {
 static BusMotorStatus bus_motor_group_stop_impl(BusMotorGroupId group_id) {
     BusMotorGroupEntry* group = bus_motor_group_find(group_id);
     BusMotorStatus status;
+    BusMotorStatus result = MOTOR_STATUS_OK;
     uint8_t i;
 
     if(group == 0) {
@@ -830,12 +837,10 @@ static BusMotorStatus bus_motor_group_stop_impl(BusMotorGroupId group_id) {
 
     for(i = 0u; i < group->count; ++i) {
         status = bus_motor_stop_impl(group->motors[i]);
-        if(status != MOTOR_STATUS_OK) {
-            return status;
-        }
+        if(result == MOTOR_STATUS_OK && status != MOTOR_STATUS_OK) result = status;
     }
 
-    return MOTOR_STATUS_OK;
+    return result;
 }
 
 /**
@@ -844,6 +849,7 @@ static BusMotorStatus bus_motor_group_stop_impl(BusMotorGroupId group_id) {
 static BusMotorStatus bus_motor_group_brake_impl(BusMotorGroupId group_id) {
     BusMotorGroupEntry* group = bus_motor_group_find(group_id);
     BusMotorStatus status;
+    BusMotorStatus result = MOTOR_STATUS_OK;
     uint8_t i;
 
     if(group == 0) {
@@ -852,12 +858,10 @@ static BusMotorStatus bus_motor_group_brake_impl(BusMotorGroupId group_id) {
 
     for(i = 0u; i < group->count; ++i) {
         status = bus_motor_brake_impl(group->motors[i]);
-        if(status != MOTOR_STATUS_OK) {
-            return status;
-        }
+        if(result == MOTOR_STATUS_OK && status != MOTOR_STATUS_OK) result = status;
     }
 
-    return MOTOR_STATUS_OK;
+    return result;
 }
 
 /**
@@ -891,6 +895,7 @@ static BusMotorStatus bus_motor_group_cmd_impl(BusMotorGroupId group_id, const B
     BusMotorGroupEntry* group = bus_motor_group_find(group_id);
     BusMotorEntry* entry;
     const BusMotorDriver* driver = 0;
+    void* context = 0;
     BusMotorProfile profile;
     BusMotorStatus status;
     bool same_driver = true;
@@ -922,15 +927,16 @@ static BusMotorStatus bus_motor_group_cmd_impl(BusMotorGroupId group_id, const B
 
         if(i == 0u) {
             driver = entry->driver;
+            context = entry->context;
         }
-        else if(entry->driver != driver) {
+        else if(entry->driver != driver || entry->context != context) {
             same_driver = false;
         }
         instances[i] = entry->instance;
     }
 
     if(same_driver && driver != 0 && driver->group_command != 0) {
-        status = driver->group_command(instances, commands, group->count, policy);
+        status = driver->group_command(context, instances, commands, group->count, policy);
         if(status != MOTOR_STATUS_UNSUPPORTED || policy != BUS_MOTOR_GROUP_POLICY_DEFAULT) {
             return status;
         }
@@ -1031,7 +1037,7 @@ static BusMotorStatus bus_motor_cmd_impl(BusMotorId id, BusMotorCommand command)
         return MOTOR_STATUS_PROFILE_MISMATCH;
     }
 
-    return entry->driver->command(entry->instance, command);
+    return entry->driver->command(entry->context, entry->instance, command);
 }
 
 /** @brief 读取经确认的电流反馈 */
@@ -1043,4 +1049,34 @@ static BusMotorStatus bus_motor_feedback_current_impl(BusMotorId id, float* curr
     if((feedback.valid & BUS_MOTOR_FEEDBACK_CURRENT) == 0u) return MOTOR_STATUS_UNSUPPORTED;
     *current = feedback.current;
     return MOTOR_STATUS_OK;
+}
+
+void* bus_motor_driver_context(BusMotorId id, const BusMotorDriver* expected_driver, uint16_t* instance) {
+    BusMotorEntry* entry = bus_motor_find(id);
+    if(entry == 0 || expected_driver == 0 || entry->driver != expected_driver) return 0;
+    if(instance != 0) *instance = entry->instance;
+    return entry->context;
+}
+
+bool bus_motor_driver_has_context(const void* context) {
+    if(context == 0) return false;
+    for(uint16_t i = 0u; i < BUS_MOTOR_MAX_COUNT; ++i) {
+        if(s_entries[i].used && s_entries[i].context == context) return true;
+    }
+    return false;
+}
+
+BusMotorStatus bus_motor_port_send(const BusMotorPortOps* ops, uint32_t id, const uint8_t* data, uint8_t len) {
+    if(ops == 0) return MOTOR_STATUS_PORT_ERROR;
+    if(ops->send_frame != 0) return ops->send_frame(ops->context, id, data, len);
+    if(ops->send != 0) return ops->send(id, data, len) ? MOTOR_STATUS_OK : MOTOR_STATUS_PORT_ERROR;
+    return MOTOR_STATUS_PORT_ERROR;
+}
+uint32_t bus_motor_port_now_ms(const BusMotorPortOps* ops) {
+    if(ops == 0) return 0u;
+    if(ops->clock_ms != 0) return ops->clock_ms(ops->context);
+    return ops->now_ms != 0 ? ops->now_ms() : 0u;
+}
+bool bus_motor_port_has_clock(const BusMotorPortOps* ops) {
+    return ops != 0 && (ops->clock_ms != 0 || ops->now_ms != 0);
 }

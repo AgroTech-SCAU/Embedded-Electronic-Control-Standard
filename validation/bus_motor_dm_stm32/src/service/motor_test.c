@@ -20,8 +20,11 @@ typedef enum {
     MOTOR_TEST_MODE_VEL,
 } MotorTestMode;
 
-/** 电机测试模式在主循环中提交 任何切换失败都会回到失能状态 */
+/** 电机测试模式在主循环中提交，BUSY 则逐周期推进 */
 static MotorTestMode s_test_mode = MOTOR_TEST_MODE_DISABLED;
+static MotorTestMode s_pending_mode = MOTOR_TEST_MODE_DISABLED;
+static bool s_mode_pending = false;
+static bool s_transport_fault_pending = false;
 /** PA15 的最近一次原始按键采样结果 */
 static bool s_button_raw_pressed = false;
 /** PA15 经过去抖后确认的按键状态 */
@@ -32,28 +35,29 @@ static uint32_t s_button_change_ms = 0u;
 static uint32_t s_command_ms = 0u;
 /** 最近一次反馈日志输出的时间戳 */
 static uint32_t s_log_ms = 0u;
-/** 中断写入且主循环读取的完整反馈快照 */
+/** 主循环保存的完整反馈快照 */
 static BusMotorFeedback s_latest_feedback;
 /** 是否至少收到过一帧属于本业务电机的反馈 */
-static volatile bool s_feedback_valid = false;
+static bool s_feedback_valid = false;
 /** 有效反馈累计次数用于观察链路活性 */
-static volatile uint32_t s_feedback_count = 0u;
-/** 中断记录的新故障等待主循环执行安全处理 */
-static volatile bool s_motor_fault_pending = false;
+static uint32_t s_feedback_count = 0u;
+/** 收帧处理记录的新故障等待业务执行安全处理 */
+static bool s_motor_fault_pending = false;
 /** 最近一次被识别为故障的驱动错误码 */
-static volatile uint8_t s_motor_fault_code = 0u;
+static uint8_t s_motor_fault_code = 0u;
 /** 故障锁存后必须先通过一次按键清错 */
 static bool s_fault_latched = false;
 
 static bool motor_test_set_mode(MotorTestMode mode);
+static bool motor_test_poll_mode(void);
 static bool motor_test_recover_fault(void);
 static BusMotorStatus motor_test_send_command(void);
 static void motor_test_update_rgb(void);
 static void motor_test_log_feedback(void);
 static const char* motor_test_mode_str(MotorTestMode mode);
 
-void motor_test_on_feedback_from_isr(const BusMotorFeedback* feedback) {
-    /* 此函数运行在 FDCAN 中断上下文 因此只复制数据并记录事件 */
+void motor_test_on_feedback(const BusMotorFeedback* feedback) {
+    /* 驱动解析与业务均由主循环串行调用 */
     if(feedback == 0 || feedback->id != (BusMotorId)MOTOR_TEST_ID_MAIN) {
         return;
     }
@@ -62,11 +66,13 @@ void motor_test_on_feedback_from_isr(const BusMotorFeedback* feedback) {
     s_feedback_count++;
     s_feedback_valid = true;
 
-    if(feedback->error_code >= 0x08u && feedback->error_code <= 0x0Eu) {
+    if((feedback->valid & BUS_MOTOR_FEEDBACK_STATE) != 0u && feedback->state == BUS_MOTOR_STATE_FAULT) {
         s_motor_fault_code = feedback->error_code;
         s_motor_fault_pending = true;
     }
 }
+
+void motor_test_on_transport_error(void) { s_transport_fault_pending = true; }
 
 bool motor_test_init(void) {
     BusMotorStatus status;
@@ -94,9 +100,11 @@ bool motor_test_init(void) {
     s_button_raw_pressed = HAL_GPIO_ReadPin(USER_KEY_GPIO_Port, USER_KEY_Pin) == GPIO_PIN_RESET;
     now_ms = HAL_GetTick();
 
-    /* 原子重置全部业务状态 防止上一轮的反馈或故障在重初始化后被当作新事件 */
-    __disable_irq();
+    /* RX 解析和业务均串行运行，不在中断修改驱动或业务状态 */
     s_test_mode = MOTOR_TEST_MODE_DISABLED;
+    s_pending_mode = MOTOR_TEST_MODE_DISABLED;
+    s_mode_pending = false;
+    s_transport_fault_pending = false;
     s_button_stable_pressed = s_button_raw_pressed;
     s_button_change_ms = now_ms;
     s_command_ms = now_ms;
@@ -107,7 +115,6 @@ bool motor_test_init(void) {
     s_motor_fault_pending = false;
     s_motor_fault_code = 0u;
     s_fault_latched = false;
-    __enable_irq();
     motor_test_update_rgb();
 
     log_info("MOTOR test ready: logical_id=%u mode=%s",
@@ -120,17 +127,15 @@ void motor_test_process(void) {
     bool pressed;
     uint32_t now_ms = HAL_GetTick();
 
-    /* 中断只置位故障 主循环在临界区取走事件后执行可能耗时的失能与日志 */
-    if(s_motor_fault_pending) {
-        uint8_t fault_code;
-
-        __disable_irq();
-        fault_code = s_motor_fault_code;
+    if(s_motor_fault_pending || s_transport_fault_pending) {
+        uint8_t fault_code = s_motor_fault_code;
+        bool transport = s_transport_fault_pending;
         s_motor_fault_pending = false;
-        __enable_irq();
+        s_transport_fault_pending = false;
         s_fault_latched = true;
         (void)motor_test_set_mode(MOTOR_TEST_MODE_DISABLED);
-        log_error("MOTOR fault latched: code=0x%02X; press USER_KEY to clear", fault_code);
+        if(transport) log_error("MOTOR RX queue overflow; output disabled and fault latched");
+        else log_error("MOTOR fault latched: code=0x%02X; press USER_KEY to clear", fault_code);
         return;
     }
 
@@ -149,13 +154,16 @@ void motor_test_process(void) {
                 (void)motor_test_recover_fault();
             }
             else {
-                MotorTestMode next_mode = s_test_mode == MOTOR_TEST_MODE_VEL
+                MotorTestMode current = s_mode_pending ? s_pending_mode : s_test_mode;
+                MotorTestMode next_mode = current == MOTOR_TEST_MODE_VEL
                                               ? MOTOR_TEST_MODE_DISABLED
-                                              : (MotorTestMode)(s_test_mode + 1u);
+                                              : (MotorTestMode)(current + 1u);
                 (void)motor_test_set_mode(next_mode);
             }
         }
     }
+
+    if(s_mode_pending) (void)motor_test_poll_mode();
 
     /* 运动模式按固定周期重发目标 防止控制指令丢失造成链路中断 */
     if(s_test_mode != MOTOR_TEST_MODE_DISABLED &&
@@ -181,75 +189,61 @@ void motor_test_process(void) {
 }
 
 static bool motor_test_set_mode(MotorTestMode mode) {
-    BusMotorProfile profile;
-    BusMotorStatus status;
-    BusMotorStatus cleanup_status;
-
-    /* 每次切换先提交本地失能并发送失能请求 让失败路径拥有唯一安全落点 */
+    /* Disable once when a new target is requested; never abort a BUSY poll */
+    s_mode_pending = false;
     s_test_mode = MOTOR_TEST_MODE_DISABLED;
     motor_test_update_rgb();
-    status = bus_motor.basic.disable((BusMotorId)MOTOR_TEST_ID_MAIN);
+    BusMotorStatus status = bus_motor.basic.disable((BusMotorId)MOTOR_TEST_ID_MAIN);
     if(status != MOTOR_STATUS_OK) {
         s_fault_latched = true;
-        log_error("MOTOR disable request failed: status=%s; motor safety unconfirmed and fault latched",
-                  bus_motor.status_str(status));
+        log_error("MOTOR disable request failed: status=%s; safety unconfirmed", bus_motor.status_str(status));
         return false;
     }
-
     if(mode == MOTOR_TEST_MODE_DISABLED) {
-        log_info("MOTOR mode=%s", motor_test_mode_str(s_test_mode));
+        log_info("MOTOR mode=DISABLED");
         return true;
     }
+    s_pending_mode = mode;
+    s_mode_pending = true;
+    return true;
+}
 
-    /* 位置速度和纯速度测试分别选择匹配的通用控制 profile */
-    profile = mode == MOTOR_TEST_MODE_POS_VEL
-                  ? BUS_MOTOR_PROFILE_POSITION
-                  : BUS_MOTOR_PROFILE_VELOCITY;
-    status = bus_motor.profile.activate((BusMotorId)MOTOR_TEST_ID_MAIN, profile);
-    if(status == MOTOR_STATUS_OK) {
-        status = bus_motor.basic.enable((BusMotorId)MOTOR_TEST_ID_MAIN);
-    }
+static bool motor_test_poll_mode(void) {
+    MotorTestMode mode = s_pending_mode;
+    BusMotorProfile profile = mode == MOTOR_TEST_MODE_POS_VEL ? BUS_MOTOR_PROFILE_POSITION : BUS_MOTOR_PROFILE_VELOCITY;
+    BusMotorStatus status = bus_motor.profile.activate((BusMotorId)MOTOR_TEST_ID_MAIN, profile);
+    if(status == MOTOR_STATUS_BUSY) return true;
+    if(status == MOTOR_STATUS_OK) status = bus_motor.basic.enable((BusMotorId)MOTOR_TEST_ID_MAIN);
     if(status == MOTOR_STATUS_OK) {
         s_test_mode = mode;
         status = motor_test_send_command();
     }
+    s_mode_pending = false;
     if(status != MOTOR_STATUS_OK) {
-        cleanup_status = bus_motor.basic.disable((BusMotorId)MOTOR_TEST_ID_MAIN);
+        BusMotorStatus cleanup = bus_motor.basic.disable((BusMotorId)MOTOR_TEST_ID_MAIN);
         s_test_mode = MOTOR_TEST_MODE_DISABLED;
+        if(cleanup != MOTOR_STATUS_OK) s_fault_latched = true;
         motor_test_update_rgb();
-        if(cleanup_status != MOTOR_STATUS_OK) {
-            s_fault_latched = true;
-            log_error("MOTOR mode switch unsafe: target=%s status=%s cleanup_disable=%s; fault latched",
-                      motor_test_mode_str(mode),
-                      bus_motor.status_str(status),
-                      bus_motor.status_str(cleanup_status));
-            return false;
-        }
-        log_error("MOTOR mode switch failed: target=%s status=%s",
-                  motor_test_mode_str(mode),
-                  bus_motor.status_str(status));
+        log_error("MOTOR mode switch failed: target=%s status=%s cleanup=%s", motor_test_mode_str(mode),
+                  bus_motor.status_str(status), bus_motor.status_str(cleanup));
         return false;
     }
-
-    /* 首帧成功后重置命令计时 防止同一主循环重复发送目标 */
     s_command_ms = HAL_GetTick();
     motor_test_update_rgb();
-    log_info("MOTOR mode=%s target_pos_mrad=%ld target_vel_mrad_s=%ld",
-             motor_test_mode_str(s_test_mode),
-             (long)(mode == MOTOR_TEST_MODE_POS_VEL ? 3140 : 0),
-             3140L);
+    log_info("MOTOR mode=%s target_pos_mrad=%ld target_vel_mrad_s=%ld", motor_test_mode_str(mode),
+             (long)(mode == MOTOR_TEST_MODE_POS_VEL ? 3140 : 0), 3140L);
     return true;
 }
 
 static bool motor_test_recover_fault(void) {
     BusMotorStatus status;
 
-    /* 清错期间保持本地失能与红灯 并在临界区丢弃尚未消费的旧故障事件 */
+    /* 清错期间保持本地失能，取消待切换目标 */
     s_test_mode = MOTOR_TEST_MODE_DISABLED;
+    s_mode_pending = false;
     motor_test_update_rgb();
-    __disable_irq();
     s_motor_fault_pending = false;
-    __enable_irq();
+    s_transport_fault_pending = false;
     status = bus_motor.basic.disable((BusMotorId)MOTOR_TEST_ID_MAIN);
     if(status == MOTOR_STATUS_OK) {
         delay_ms(20u);
@@ -272,6 +266,10 @@ static BusMotorStatus motor_test_send_command(void) {
         if(status != MOTOR_STATUS_OK) {
             s_fault_latched = true;
             return status;
+        }
+        if((feedback.valid & BUS_MOTOR_FEEDBACK_STATE) != 0u && feedback.state == BUS_MOTOR_STATE_FAULT) {
+            s_fault_latched = true;
+            return MOTOR_STATUS_ERROR;
         }
     }
 
@@ -320,12 +318,10 @@ static void motor_test_log_feedback(void) {
     bool valid;
     uint32_t count;
 
-    /* 从中断共享状态复制一致快照后立即恢复中断 日志格式化不阻塞反馈接收 */
-    __disable_irq();
+    /* 主循环内复制快照，日志处理不参与驱动解析 */
     feedback = s_latest_feedback;
     valid = s_feedback_valid;
     count = s_feedback_count;
-    __enable_irq();
 
     if(!valid) {
         log_info("MOTOR feedback: mode=%s waiting rx=%lu",

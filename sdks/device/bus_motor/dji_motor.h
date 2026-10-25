@@ -44,7 +44,30 @@ typedef struct {
     bool pid_started;
 } DjiMotorInstance;
 
-/** @brief 初始化单 CAN 总线驱动，必须提供 send 和 now_ms */
+/** @brief One independent CAN bus. Zero-initialize before its first init
+ * Bus, ops.context and caller-owned instances must outlive every logical binding
+ * PortOps is copied by init
+ * All calls (including RX parsing) must be serialized by the caller */
+typedef struct {
+    BusMotorPortOps ops;
+    DjiMotorInstance* instances;
+    uint16_t capacity;
+    bool zero_pending[2];
+    bool initialized;
+} DjiMotorBus;
+
+BusMotorStatus dji_motor_bus_init(DjiMotorBus* bus, const BusMotorPortOps* ops,
+    DjiMotorInstance* instances, uint16_t capacity);
+BusMotorStatus dji_motor_bus_bind(DjiMotorBus* bus, BusMotorId motor_id, const DjiMotorConfig* config);
+BusMotorStatus dji_motor_bus_parse_feedback_frame(DjiMotorBus* bus, uint32_t frame_id,
+    const uint8_t data[8], BusMotorFeedback* feedback);
+/** @brief Queued RX must preserve its original arrival time for freshness checks */
+BusMotorStatus dji_motor_bus_parse_feedback_frame_at(DjiMotorBus* bus, uint32_t frame_id,
+    const uint8_t data[8], uint32_t received_ms, BusMotorFeedback* feedback);
+BusMotorStatus dji_motor_bus_update(DjiMotorBus* bus);
+BusMotorStatus dji_motor_bus_disable_all(DjiMotorBus* bus);
+
+/** @brief Legacy convenience wrappers use one private default bus */
 BusMotorStatus dji_motor_init(const BusMotorPortOps* ops, DjiMotorInstance* instances, uint16_t capacity);
 /** @brief 显式绑定逻辑 ID 与物理 ID，不在 SDK 固定机器人编号 */
 BusMotorStatus dji_motor_bind(BusMotorId motor_id, const DjiMotorConfig* config);
@@ -52,5 +75,9 @@ BusMotorStatus dji_motor_bind(BusMotorId motor_id, const DjiMotorConfig* config)
 BusMotorStatus dji_motor_parse_feedback_frame(uint32_t frame_id, const uint8_t data[8], BusMotorFeedback* feedback);
 /** @brief 每个控制周期调用，反馈超时则清零并锁存软件失能，恢复后须显式 enable */
 BusMotorStatus dji_motor_update(void);
+
+/** @brief Clear and disable every registered output before sending zero frames per bank
+ * A failed send retains zero_pending and requires an explicit later retry */
+BusMotorStatus dji_motor_disable_all(void);
 
 #endif

@@ -16,6 +16,19 @@ static bool init_ok = false;
 
 // ! ========================= 接 口 函 数 实 现 ========================= ! //
 
+static inline bool entry_motor_wait(uint32_t ms) {
+    while(ms-- != 0u) {
+        if(assemble_motor_process() != SYSTEM_STATUS_OK) {
+            init_ok = false;
+            motor_test_on_transport_error();
+            motor_test_process();
+            return false;
+        }
+        delay_ms(1u);
+    }
+    return true;
+}
+
 static inline void entry_init(void) {
     /* 按依赖顺序装配硬件，最后初始化电机测试业务 */
     if(assemble_delay() != SYSTEM_STATUS_OK)
@@ -37,13 +50,13 @@ static inline void entry_init(void) {
     if(!motor_test_init())
         return;
     log_info("BOOT motor assembly ready");
-    delay_ms(100);
+    if(!entry_motor_wait(100u)) return;
     log_info("BOOT motor test ready");
-    delay_ms(100);
+    if(!entry_motor_wait(100u)) return;
 
     init_ok = true;
     log_info("System initialized successfully");
-    delay_ms(100);
+    if(!entry_motor_wait(100u)) return;
 }
 
 static inline void entry_loop(void) {
@@ -51,6 +64,7 @@ static inline void entry_loop(void) {
         return;
     }
 
+    if(assemble_motor_process() != SYSTEM_STATUS_OK) motor_test_on_transport_error();
     motor_test_process();
 }
 
