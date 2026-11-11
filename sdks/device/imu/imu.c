@@ -121,6 +121,16 @@ ImuStatus imu_get_sample(ImuSample* sample) {
     return IMU_STATUS_OK;
 }
 
+ImuStatus imu_set_stationary(bool stationary) {
+    if(imu_instance == 0) return IMU_STATUS_NO_INSTANCE;
+    if(imu_instance->set_stationary == 0) return IMU_STATUS_UNSUPPORTED;
+    return imu_instance->set_stationary(stationary);
+}
+
+bool imu_is_calibrated(void) {
+    return imu_instance != 0 && imu_instance->is_calibrated != 0 && imu_instance->is_calibrated();
+}
+
 const char* imu_status_str(ImuStatus status) {
     if(imu_instance != 0 && imu_instance->status_str != 0) {
         return imu_instance->status_str(status);

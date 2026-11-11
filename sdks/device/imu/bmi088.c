@@ -95,6 +95,8 @@ static ImuGyro bmi088_get_gyro_bias(void);
 static ImuGyro bmi088_get_gyro_corrected(void);
 static ImuAngle bmi088_get_angle(void);
 static ImuStatus bmi088_get_sample(ImuSample* sample);
+static ImuStatus bmi088_set_stationary(bool stationary);
+static bool bmi088_is_calibrated(void);
 static const char* bmi088_status_str(ImuStatus status);
 
 static void bmi088_gpio_init(void);
@@ -117,9 +119,9 @@ static void bmi088_attitude_update(void);
 static Bmi088Error bmi088_device_init(void);
 static Bmi088Error bmi088_accel_init(void);
 static Bmi088Error bmi088_gyro_init(void);
-static void bmi088_read_gyro_raw(float gyro[3]);
-static void bmi088_read_accel_raw(float accel[3]);
-static void bmi088_read_temp_raw(float* temperature);
+static bool bmi088_read_gyro_raw(float gyro[3]);
+static bool bmi088_read_accel_raw(float accel[3]);
+static bool bmi088_read_temp_raw(float* temperature);
 static void bmi088_async_init(void);
 static void bmi088_notify_gyro_data_ready(void);
 static void bmi088_notify_accel_data_ready(void);
@@ -200,6 +202,7 @@ static bool s_bmi088_attitude_enabled = false;
 static Bmi088Error s_bmi088_init_error = BMI088_ERROR_NO_ERROR;
 static float s_bmi088_temp = 0.0f;
 static bool s_bmi088_is_initialized = false;
+static bool s_bmi088_io_error = false;
 static volatile Bmi088AsyncNext s_bmi088_async_next = BMI088_ASYNC_NEXT_GYRO;
 
 /**
@@ -215,6 +218,8 @@ const ImuInterface bmi088_instance = {
     .get_angle = bmi088_get_angle,
     .get_sample = bmi088_get_sample,
     .status_str = bmi088_status_str,
+    .set_stationary = bmi088_set_stationary,
+    .is_calibrated = bmi088_is_calibrated,
 };
 
 /**
@@ -230,6 +235,8 @@ const ImuInterface bmi088_blocking_instance = {
     .get_angle = bmi088_get_angle,
     .get_sample = bmi088_get_sample,
     .status_str = bmi088_status_str,
+    .set_stationary = bmi088_set_stationary,
+    .is_calibrated = bmi088_is_calibrated,
 };
 
 ImuStatus bmi088_make_config(Bmi088Config* config, const Bmi088PortOps* ops, const uint16_t accel_int_pin, const uint16_t gyro_int_pin) {
@@ -247,7 +254,7 @@ ImuStatus bmi088_make_config(Bmi088Config* config, const Bmi088PortOps* ops, con
     config->attitude.acc_norm = 9.80665f;
     config->attitude.acc_norm_tolerance = 1.5f;
     config->attitude.max_acc_age_us = 20000U;
-    config->attitude.gyro_calib_var_threshold = 0.01f;
+    config->attitude.gyro_calib_var_threshold = 0.0001f;
     config->attitude.complementary_tau = 0.5f;
     config->attitude.mahony_kp = 2.0f;
     config->attitude.mahony_ki = 0.0f;
@@ -256,16 +263,16 @@ ImuStatus bmi088_make_config(Bmi088Config* config, const Bmi088PortOps* ops, con
     config->attitude.gyro_y_temp_coeff = 0.0f;
 
     /**
-     * 基于冷启动到约 33 C 升温日志的固定拟合：
-     * bias_eff_z = gyro_z_bias_offset + gyro_z_temp_coeff * temp
+     * 保留原升温日志的温度斜率待实测复核；截距由每次启动静止标定得到
+     * bias_eff_z = startup_bias_z + k_z * (temp - startup_temp) + residual_z
      */
     config->attitude.gyro_z_temp_coeff = 0.000038f;
-    config->attitude.gyro_z_bias_offset = 0.00090f;
+    config->attitude.gyro_z_bias_offset = 0.0f;
     config->attitude.gyro_z_bias_temp_coeff = 0.0f;
 
-    config->attitude.zru_gyro_threshold = 0.0f;
+    config->attitude.zru_gyro_threshold = 0.01f;
     config->attitude.zru_min_static_us = 0U;
-    config->attitude.zru_bias_gain = 0.0f;
+    config->attitude.zru_bias_gain = 0.2f;
 
     return IMU_STATUS_OK;
 }
@@ -345,13 +352,19 @@ ImuStatus bmi088_get_attitude_debug(Bmi088AttitudeDebug* debug) {
     debug->gyro_temp_coeff.z = attitude->config.gyro_z_temp_coeff;
     debug->zru_enabled = attitude->zru_enabled;
     debug->zru_active = attitude->zru_active;
+    debug->gyro_bias_effective = attitude->gyro_bias_effective;
+    debug->gyro_bias_residual = attitude->gyro_bias_residual;
+    debug->gyro_timestamp_us = s_bmi088_sample.gyro_timestamp_us;
+    debug->acc_timestamp_us = s_bmi088_sample.acc_timestamp_us;
+    debug->temp_timestamp_us = s_bmi088_sample.temp_timestamp_us;
+    debug->sample_flags = s_bmi088_sample.flags;
+    debug->calibrated = attitude->calibrated;
+    debug->stationary = attitude->stationary;
 
     return IMU_STATUS_OK;
 }
 
 ImuStatus bmi088_set_zru_enabled(bool enabled) {
-    (void)enabled;
-
     if(!s_bmi088_is_initialized) {
         return IMU_STATUS_NOT_INITIALIZE;
     }
@@ -360,7 +373,7 @@ ImuStatus bmi088_set_zru_enabled(bool enabled) {
         return IMU_STATUS_UNSUPPORTED;
     }
 
-    s_bmi088_attitude.zru_enabled = false;
+    s_bmi088_attitude.zru_enabled = enabled;
     s_bmi088_attitude.zru_active = false;
     s_bmi088_attitude.zru_static_time_us = 0U;
     return IMU_STATUS_OK;
@@ -371,7 +384,18 @@ bool bmi088_is_zru_enabled(void) {
         return false;
     }
 
-    return false;
+    return s_bmi088_attitude.zru_enabled;
+}
+
+static ImuStatus bmi088_set_stationary(bool stationary) {
+    if(!s_bmi088_is_initialized) return IMU_STATUS_NOT_INITIALIZE;
+    if(!s_bmi088_attitude_enabled) return IMU_STATUS_UNSUPPORTED;
+    imu_attitude_set_stationary(&s_bmi088_attitude, stationary);
+    return IMU_STATUS_OK;
+}
+
+static bool bmi088_is_calibrated(void) {
+    return s_bmi088_is_initialized && s_bmi088_attitude_enabled && s_bmi088_attitude.calibrated;
 }
 
 /**
@@ -431,7 +455,10 @@ static ImuStatus bmi088_init_common(const void* config, bool require_async_ops) 
     s_bmi088_gyro_sen = bmi088_config->gyro_sen;
     s_bmi088_accel_int_pin = bmi088_config->accel_int_pin;
     s_bmi088_gyro_int_pin = bmi088_config->gyro_int_pin;
+    s_bmi088_is_initialized = false;
+    s_bmi088_io_error = false;
     s_bmi088_init_error = bmi088_device_init();
+    if(s_bmi088_io_error) s_bmi088_init_error = BMI088_ERROR_NO_SENSOR;
     bmi088_async_init();
 
     s_bmi088_acc = (ImuAcc){ 0.0f, 0.0f, 0.0f };
@@ -464,8 +491,9 @@ static ImuStatus bmi088_update(void) {
         return IMU_STATUS_NOT_INITIALIZE;
     }
 
-    (void)bmi088_async_poll();
     now_us = bmi088_now_us();
+    bmi088_update_temp_cache(now_us, &sample_flags);
+    (void)bmi088_async_poll();
 
     if(bmi088_async_get_gyro(raw_gyro)) {
         s_bmi088_gyro = bmi088_make_gyro(raw_gyro);
@@ -485,9 +513,13 @@ static ImuStatus bmi088_update(void) {
         }
     }
 
-    bmi088_update_temp_cache(now_us, &sample_flags);
-
+    if((now_us - s_bmi088_sample.acc_timestamp_us) > BMI088_ACCEL_STALE_TIMEOUT_US)
+        sample_flags &= (uint8_t)~IMU_SAMPLE_ACC_VALID;
+    if((now_us - s_bmi088_sample.gyro_timestamp_us) > BMI088_GYRO_STALE_TIMEOUT_US)
+        sample_flags &= (uint8_t)~IMU_SAMPLE_GYRO_VALID;
+    s_bmi088_sample.flags = sample_flags;
     if(!updated) {
+        imu_attitude_set_stationary(&s_bmi088_attitude, false);
         return IMU_STATUS_NOT_READY;
     }
 
@@ -502,28 +534,31 @@ static ImuStatus bmi088_update(void) {
 static ImuStatus bmi088_blocking_update(void) {
     float raw_acc[3] = { 0.0f };
     float raw_gyro[3] = { 0.0f };
-    uint32_t now_us = 0U;
+    if(!s_bmi088_is_initialized) return IMU_STATUS_NOT_INITIALIZE;
 
-    if(!s_bmi088_is_initialized) {
-        return IMU_STATUS_NOT_INITIALIZE;
+    /* Publish only complete successful frames; a failed read must not refresh timestamps. */
+    s_bmi088_sample.flags &= IMU_SAMPLE_TEMP_VALID;
+    if(!bmi088_read_accel_raw(raw_acc)) {
+        imu_attitude_set_stationary(&s_bmi088_attitude, false);
+        return IMU_STATUS_ERROR;
     }
-
-    bmi088_read_gyro_raw(raw_gyro);
-    bmi088_read_accel_raw(raw_acc);
-
+    const uint32_t acc_us = bmi088_now_us();
+    if(!bmi088_read_gyro_raw(raw_gyro)) {
+        imu_attitude_set_stationary(&s_bmi088_attitude, false);
+        return IMU_STATUS_ERROR;
+    }
+    const uint32_t gyro_us = bmi088_now_us();
     s_bmi088_gyro = bmi088_make_gyro(raw_gyro);
     s_bmi088_sample.gyro = s_bmi088_gyro;
-    now_us = bmi088_now_us();
-    s_bmi088_sample.gyro_timestamp_us = now_us;
-    s_bmi088_sample.flags = IMU_SAMPLE_GYRO_NEW | IMU_SAMPLE_GYRO_VALID |
-        (s_bmi088_sample.flags & IMU_SAMPLE_TEMP_VALID);
+    s_bmi088_sample.gyro_timestamp_us = gyro_us;
+    s_bmi088_sample.flags |= IMU_SAMPLE_GYRO_NEW | IMU_SAMPLE_GYRO_VALID;
     if(bmi088_acc_sample_is_reasonable(raw_acc)) {
         s_bmi088_acc = bmi088_make_acc(raw_acc);
         s_bmi088_sample.acc = s_bmi088_acc;
-        s_bmi088_sample.acc_timestamp_us = now_us;
+        s_bmi088_sample.acc_timestamp_us = acc_us;
         s_bmi088_sample.flags |= IMU_SAMPLE_ACC_NEW | IMU_SAMPLE_ACC_VALID;
     }
-    bmi088_update_temp_cache(now_us, &s_bmi088_sample.flags);
+    bmi088_update_temp_cache(gyro_us, &s_bmi088_sample.flags);
     bmi088_attitude_update();
     return IMU_STATUS_OK;
 }
@@ -707,14 +742,12 @@ static Bmi088Error bmi088_gyro_init(void) {
 /**
  * @brief 阻塞读取 BMI088 陀螺仪
  */
-static void bmi088_read_gyro_raw(float gyro[3]) {
+static bool bmi088_read_gyro_raw(float gyro[3]) {
     uint8_t buf[6] = { 0U };
     int16_t raw_value = 0;
 
-    if(gyro == 0) {
-        return;
-    }
-
+    if(gyro == 0) return false;
+    s_bmi088_io_error = false;
     bmi088_gyro_cs_low();
     bmi088_read_write_byte(BMI088_GYRO_X_L | 0x80U);
 
@@ -723,6 +756,7 @@ static void bmi088_read_gyro_raw(float gyro[3]) {
     }
 
     bmi088_gyro_cs_high();
+    if(s_bmi088_io_error) return false;
 
     raw_value = (int16_t)(((uint16_t)buf[1] << 8) | buf[0]);
     gyro[0] = raw_value * s_bmi088_gyro_sen;
@@ -732,20 +766,20 @@ static void bmi088_read_gyro_raw(float gyro[3]) {
 
     raw_value = (int16_t)(((uint16_t)buf[5] << 8) | buf[4]);
     gyro[2] = raw_value * s_bmi088_gyro_sen;
+    return true;
 }
 
 /**
  * @brief 阻塞读取 BMI088 加速度计
  */
-static void bmi088_read_accel_raw(float accel[3]) {
+static bool bmi088_read_accel_raw(float accel[3]) {
     uint8_t buf[6] = { 0U };
     int16_t raw_value = 0;
 
-    if(accel == 0) {
-        return;
-    }
-
+    if(accel == 0) return false;
+    s_bmi088_io_error = false;
     bmi088_accel_read_burst(BMI088_ACCEL_XOUT_L, buf, sizeof(buf));
+    if(s_bmi088_io_error) return false;
 
     raw_value = (int16_t)(((uint16_t)buf[1] << 8) | buf[0]);
     accel[0] = raw_value * s_bmi088_accel_sen;
@@ -755,20 +789,20 @@ static void bmi088_read_accel_raw(float accel[3]) {
 
     raw_value = (int16_t)(((uint16_t)buf[5] << 8) | buf[4]);
     accel[2] = raw_value * s_bmi088_accel_sen;
+    return true;
 }
 
 /**
  * @brief 阻塞读取 BMI088 温度
  */
-static void bmi088_read_temp_raw(float* temperature) {
+static bool bmi088_read_temp_raw(float* temperature) {
     uint8_t buf[2] = { 0U };
     int16_t raw_value = 0;
 
-    if(temperature == 0) {
-        return;
-    }
-
+    if(temperature == 0) return false;
+    s_bmi088_io_error = false;
     bmi088_accel_read_burst(BMI088_TEMP_M, buf, sizeof(buf));
+    if(s_bmi088_io_error || buf[0] == 0x80U) return false;
 
     raw_value = (int16_t)((buf[0] << 3) | (buf[1] >> 5));
     if(raw_value > 1023) {
@@ -776,6 +810,7 @@ static void bmi088_read_temp_raw(float* temperature) {
     }
 
     *temperature = raw_value * BMI088_TEMP_FACTOR + BMI088_TEMP_OFFSET;
+    return true;
 }
 
 /**
@@ -1079,7 +1114,11 @@ static void bmi088_gyro_cs_high(void) {
  * @brief SPI 单字节收发
  */
 static uint8_t bmi088_read_write_byte(uint8_t tx_data) {
-    return s_bmi088_ops->read_write_byte(tx_data);
+    uint8_t rx_data = 0U;
+    /* Stop after the first failed byte so a timeout is paid once per frame. */
+    if(!s_bmi088_io_error && !s_bmi088_ops->read_write_byte(tx_data, &rx_data))
+        s_bmi088_io_error = true;
+    return rx_data;
 }
 
 /**
@@ -1296,7 +1335,7 @@ static void bmi088_dma_maintain_after_finish(uint16_t len) {
 }
 
 static void bmi088_update_temp_cache(uint32_t now_us, uint8_t* sample_flags) {
-    if(sample_flags == 0) {
+    if(sample_flags == 0 || s_bmi088_dma_state != BMI088_DMA_IDLE) {
         return;
     }
 
@@ -1309,26 +1348,17 @@ static void bmi088_update_temp_cache(uint32_t now_us, uint8_t* sample_flags) {
         return;
     }
 
-    bmi088_read_temp_raw(&s_bmi088_temp);
+    if(!bmi088_read_temp_raw(&s_bmi088_temp)) {
+        *sample_flags &= (uint8_t)~IMU_SAMPLE_TEMP_VALID;
+        return;
+    }
     s_bmi088_sample.temperature = s_bmi088_temp;
     s_bmi088_sample.temp_timestamp_us = now_us;
     *sample_flags |= IMU_SAMPLE_TEMP_NEW | IMU_SAMPLE_TEMP_VALID;
 }
 
 static ImuGyro bmi088_calc_gyro_temp_comp(void) {
-    ImuGyro gyro_temp_comp = { 0.0f, 0.0f, 0.0f };
-
-    if(!s_bmi088_attitude_enabled || (s_bmi088_sample.flags & IMU_SAMPLE_TEMP_VALID) == 0U) {
-        return gyro_temp_comp;
-    }
-
-    gyro_temp_comp.x = s_bmi088_attitude.config.gyro_x_temp_coeff * s_bmi088_sample.temperature;
-    gyro_temp_comp.y = s_bmi088_attitude.config.gyro_y_temp_coeff * s_bmi088_sample.temperature;
-    gyro_temp_comp.z =
-        s_bmi088_attitude.gyro_z_bias_effective -
-        s_bmi088_attitude.gyro_bias.z;
-
-    return gyro_temp_comp;
+    return s_bmi088_attitude.gyro_temp_comp;
 }
 
 static float bmi088_acc_norm(const float acc[3]) {

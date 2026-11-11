@@ -2,6 +2,7 @@
 #define _imu_h_
 
 #include <stdint.h>
+#include <stdbool.h>
 
 // ! ========================= 接 口 变 量 / Typedef 声 明 ========================= ! //
 
@@ -118,13 +119,13 @@ typedef struct {
 
     float gyro_x_temp_coeff;    /**< 角速度 x 轴温度补偿系数，单位 rad/s/℃；0 表示不启用温度补偿 */
     float gyro_y_temp_coeff;    /**< 角速度 y 轴温度补偿系数，单位 rad/s/℃；0 表示不启用温度补偿 */
-    float gyro_z_temp_coeff;    /**< 角速度 z 轴温度补偿系数，单位 rad/s/℃；与当前温度直接相乘 */
-    float gyro_z_bias_offset;   /**< z 轴固定 bias 截距，单位 rad/s */
-    float gyro_z_bias_temp_coeff; /**< 兼容保留字段；当前实现不再使用启动 temp_ref 参与 z 轴补偿 */
+    float gyro_z_temp_coeff;    /**< 角速度 z 轴温度补偿系数，单位 rad/s/℃；相对启动参考温度 */
+    float gyro_z_bias_offset;   /**< 兼容保留；启动实测零偏替代固定截距 */
+    float gyro_z_bias_temp_coeff; /**< 兼容保留；温度斜率统一使用 gyro_z_temp_coeff */
 
     float zru_gyro_threshold;   /**< 静止 ZRU 的三轴角速度阈值，单位 rad/s；<=0 表示关闭 ZRU */
     uint32_t zru_min_static_us; /**< 触发 ZRU 前要求连续静止的最短时间，单位 us */
-    float zru_bias_gain;        /**< ZRU 对 gyro_bias.z 的在线修正增益，单位 1/s；0 表示不修正 */
+    float zru_bias_gain;        /**< 可信静止时三轴残余零偏的在线增益，单位 1/s；0 表示不修正 */
 } ImuAttitudeConfig;
 
 /**
@@ -143,6 +144,8 @@ typedef struct {
     ImuAngle(*get_angle)(void);                /**< 获取最近一次缓存的姿态角 */
     ImuStatus(*get_sample)(ImuSample* sample); /**< 获取最近一帧采样；可清除具体驱动的新数据标志 */
     const char* (*status_str)(ImuStatus status); /**< 状态码转字符串 */
+    ImuStatus(*set_stationary)(bool stationary); /**< 启动时外部轮速/命令静止候选；运行时已确认持续静止 */
+    bool (*is_calibrated)(void); /**< 零偏校准是否完成；可选 */
 } ImuInterface;
 
 /**
@@ -208,6 +211,9 @@ ImuAngle imu_get_angle(void);
  * @return IMU 状态码
  */
 ImuStatus imu_get_sample(ImuSample* sample);
+
+ImuStatus imu_set_stationary(bool stationary);
+bool imu_is_calibrated(void);
 
 /**
  * @brief 将 IMU 状态码转换为字符串

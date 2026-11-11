@@ -39,7 +39,7 @@ typedef struct {
     void (*accel_cs_high)(void); /**< 拉高加速度计片选 */
     void (*gyro_cs_low)(void);   /**< 拉低陀螺仪片选 */
     void (*gyro_cs_high)(void);  /**< 拉高陀螺仪片选 */
-    uint8_t(*read_write_byte)(uint8_t tx_data); /**< SPI 单字节收发 */
+    bool (*read_write_byte)(uint8_t tx_data, uint8_t* rx_data); /**< SPI 单字节收发；失败不生成有效帧 */
     bool (*transmit_receive_dma)(uint8_t* tx_data, uint8_t* rx_data, uint16_t len); /**< 可选 SPI DMA 收发 */
     void* (*get_spi_handle)(void); /**< 可选 SPI 句柄，用于 DMA 完成回调归属判断 */
     uint32_t(*now_ms)(void);       /**< 获取当前单调时间，单位 ms */
@@ -76,6 +76,14 @@ typedef struct {
     ImuGyro gyro_temp_coeff;   /**< 当前三轴温漂补偿系数，单位 rad/s/℃ */
     bool zru_enabled;          /**< true 表示当前允许执行静止 ZRU */
     bool zru_active;           /**< true 表示当前已进入静止 ZRU 修正 */
+    ImuGyro gyro_bias_effective; /**< 三轴实际扣除的零偏 */
+    ImuGyro gyro_bias_residual; /**< 三轴在线残余零偏 */
+    uint32_t gyro_timestamp_us;
+    uint32_t acc_timestamp_us;
+    uint32_t temp_timestamp_us; /**< 成功读取时间；温度传感器内部约 1.28s 更新 */
+    uint8_t sample_flags;
+    bool calibrated;
+    bool stationary;
 } Bmi088AttitudeDebug;
 
 /**
